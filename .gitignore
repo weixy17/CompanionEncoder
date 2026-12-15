@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+logs/
+weights/*/
+!weights/affine/
+!weights/deformable/

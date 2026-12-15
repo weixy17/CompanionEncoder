@@ -1,0 +1,43 @@
+{
+  "files": {
+    "T1": {
+      "path": "datasets_multimodality/example/deformable_T1_train.h5"
+    },
+    "T1_val": {
+      "path": "datasets_multimodality/example/deformable_T1_val.h5"
+    },
+    "T2": {
+      "path": "datasets_multimodality/example/deformable_T2_train.h5"
+    },
+    "T2_val": {
+      "path": "datasets_multimodality/example/deformable_T2_val.h5"
+    }
+  },
+  "image_size": [
+    128,
+    128,
+    128
+  ],
+  "subsets": {
+    "train": [
+      [
+        "T1/1",
+        "T1/100"
+      ],
+      [
+        "T2/1",
+        "T2/100"
+      ]
+    ],
+    "val": [
+      [
+        "T1_val/0",
+        "T1_val/1007"
+      ],
+      [
+        "T2_val/0",
+        "T2_val/1007"
+      ]
+    ]
+  }
+}
