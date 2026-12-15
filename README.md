@@ -72,11 +72,6 @@ python3 train_affine.py -g 0
 python3 train_deformable.py -g 0
 ```
 
-Both model classes also expose `local_ncc_loss(fixed, moving, window_size=16)`
-for a separate Local NCC fine-tuning phase. The default training path continues to
-use the global Pearson-correlation `similarity_loss`; no automatic loss cascade or
-switching schedule is applied.
-
 Run `python3 train_affine.py --help` or `python3 train_deformable.py --help` for the complete command-line option list.
 
 ## Citation
