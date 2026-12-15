@@ -1,6 +1,47 @@
+# Python bytecode and tool caches
 __pycache__/
 *.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environments and machine-specific settings
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Training logs and generated experiment artifacts
 logs/
+log/
+runs/
+outputs/
+results/
+wandb/
+events.out.tfevents.*
+*.log
+*.out
+*.err
+nohup.out
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# Keep only the released pretrained checkpoints under weights/.
 weights/*/
 !weights/affine/
 !weights/deformable/

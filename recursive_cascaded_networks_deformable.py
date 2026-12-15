@@ -12,6 +12,7 @@ import numpy as np
 import tensorflow as tf
 
 from base_networks import Encoder, VTN, affine_flow
+from similarity_losses import local_ncc_loss as compute_local_ncc_loss
 from spatial_transformer import SpatialTransformer
 
 
@@ -38,6 +39,8 @@ class RecursiveCascadedNetworks(tf.keras.Model):
     reg_factor : float
         Weight of the smoothness regulariser of the displacement field.
     """
+
+    RTCC_WEIGHT = 100.0
 
     def __init__(self, n_cascades, rep=1, reg_factor=1.0):
         super().__init__()
@@ -102,41 +105,86 @@ class RecursiveCascadedNetworks(tf.keras.Model):
             if params['raw_weight'] > 0)
         return total_loss, regularization_loss, similarity_loss
 
-    def _compose_flows(self, flows):
-        """Compose displacement fields in their application order."""
-        composed_flow = flows[0]
-        for next_flow in flows[1:]:
-            composed_flow = (
-                self.reconstruction(composed_flow, next_flow) + next_flow)
-        return composed_flow
+    @staticmethod
+    def _compose_affine_with_dense_flow(matrix_delta, affine_displacement,
+                                        dense_flow):
+        """Return the exact displacement of ``T_affine ∘ T_dense``.
 
-    def _rtcc_loss(self, forward_flow, reverse_flow, fixed_affine_flow,
-                   moving_affine_flow, fixed_mask, moving_mask):
-        """Return the masked penalties of the two RTCC residual flows."""
-        forward_cycle = [
-            moving_affine_flow, forward_flow, fixed_affine_flow, reverse_flow]
-        reverse_cycle = [
-            fixed_affine_flow, reverse_flow, moving_affine_flow, forward_flow]
-        forward_residual = self._compose_flows(forward_cycle)
-        reverse_residual = self._compose_flows(reverse_cycle)
+        For ``T_affine(x) = (I + W)x + b`` and
+        ``T_dense(x) = x + u(x)``, the composed displacement is
+        ``u_affine(x) + (I + W)u(x)``. This expression does not resample a
+        displacement field, so it introduces no interpolation or boundary
+        fill error. The dense component cannot in general be represented by
+        an affine matrix.
+        """
+        transformed_dense_flow = (
+            dense_flow
+            + tf.einsum('bij,bxyzj->bxyzi', matrix_delta, dense_flow))
+        return affine_displacement + transformed_dense_flow
 
-        forward_valid_mask = tf.ones_like(forward_residual)
-        for flow in forward_cycle[1:]:
-            forward_valid_mask = self.reconstructionseg(
-                forward_valid_mask, flow)
+    @staticmethod
+    def _masked_flow_penalty(flow, mask):
+        """Return the original RTCC flow penalty before its factor of 100.
 
-        reverse_valid_mask = tf.ones_like(reverse_residual)
-        for flow in reverse_cycle[1:]:
-            reverse_valid_mask = self.reconstructionseg(
-                reverse_valid_mask, flow)
+        This preserves the loss scale used by the released training code:
+        ``sqrt(l2_loss(masked_flow))`` is divided by the number of elements in
+        one complete displacement field, not by the number of valid elements.
+        """
+        mask = tf.cast(mask, flow.dtype)
+        masked_flow = flow * mask
+        half_squared_error = tf.nn.l2_loss(masked_flow)
+        element_count = tf.cast(
+            tf.reduce_prod(tf.shape(flow)[1:]), flow.dtype)
 
-        forward_size = np.prod(forward_residual.shape.as_list()[1:5])
-        reverse_size = np.prod(reverse_residual.shape.as_list()[1:5])
-        forward_loss = 100 * tf.sqrt(tf.nn.l2_loss(
-            forward_residual * moving_mask * forward_valid_mask)) / forward_size
-        reverse_loss = 100 * tf.sqrt(tf.nn.l2_loss(
-            reverse_residual * fixed_mask * reverse_valid_mask)) / reverse_size
-        return forward_loss, reverse_loss
+        # Preserve the exact zero value while avoiding the undefined gradient
+        # of sqrt at zero.
+        has_error = half_squared_error > 0
+        safe_half_squared_error = tf.where(
+            has_error, half_squared_error,
+            tf.ones_like(half_squared_error))
+        root_l2 = tf.where(
+            has_error,
+            tf.sqrt(safe_half_squared_error),
+            tf.zeros_like(half_squared_error))
+        return root_l2 / element_count
+
+    def _rtcc_loss(self, moving_to_fixed_flow, fixed_to_moving_flow,
+                   fixed_mask, moving_mask):
+        """Return the weighted round-trip penalties in their native domains.
+
+        ``moving_to_fixed_flow`` maps a fixed-grid coordinate to the moving
+        image, while ``fixed_to_moving_flow`` maps a moving-grid coordinate to
+        the fixed image.  Each round trip therefore requires only one flow
+        interpolation; the affine and dense parts have already been composed
+        analytically before this method is called.  The masked flow penalties
+        retain the normalization and factor of 100 used in the paper's code.
+        """
+        moving_cycle = (
+            self.reconstruction(
+                moving_to_fixed_flow, fixed_to_moving_flow)
+            + fixed_to_moving_flow)
+        fixed_cycle = (
+            self.reconstruction(
+                fixed_to_moving_flow, moving_to_fixed_flow)
+            + moving_to_fixed_flow)
+
+        # A cycle is valid where its sole flow interpolation samples inside
+        # the source grid.  Stop gradients through these geometric masks.
+        moving_valid = self.reconstructionseg(
+            tf.ones_like(fixed_mask), fixed_to_moving_flow)
+        fixed_valid = self.reconstructionseg(
+            tf.ones_like(moving_mask), moving_to_fixed_flow)
+        moving_effective_mask = moving_mask * tf.stop_gradient(moving_valid)
+        fixed_effective_mask = fixed_mask * tf.stop_gradient(fixed_valid)
+
+        moving_rtcc_loss = self._masked_flow_penalty(
+            moving_cycle, moving_effective_mask)
+        fixed_rtcc_loss = self._masked_flow_penalty(
+            fixed_cycle, fixed_effective_mask)
+        return (
+            self.RTCC_WEIGHT * moving_rtcc_loss,
+            self.RTCC_WEIGHT * fixed_rtcc_loss,
+        )
 
     def call(self, inputs):
         """inputs = (img1, img2, seg1, seg2,
@@ -190,12 +238,11 @@ class RecursiveCascadedNetworks(tf.keras.Model):
             stem_results, img1)
         flow = stem_results[-1]['agg_flow']
 
-        # ---- per-cascade metrics on the fixed image ------------------------
-        identity_matrix = tf.eye(3, batch_shape=[1])
-        moving_to_fixed_flow = tf.einsum(
-            'bij,bxyzj->bxyzi',
-            moving_affine_matrix_delta + identity_matrix,
-            flow) + moving_affine_flow
+        # The predicted transform is non-rigid, so it cannot be composed by
+        # matrix multiplication alone. This analytic affine/dense expression
+        # is exact and avoids resampling either displacement field.
+        moving_to_fixed_flow = self._compose_affine_with_dense_flow(
+            moving_affine_matrix_delta, moving_affine_flow, flow)
         warped_seg_moving = self.reconstructionseg(seg2, moving_to_fixed_flow)
         warped_seg_movingaffine = self.reconstructionseg(
             seg2, moving_affine_flow)
@@ -208,10 +255,8 @@ class RecursiveCascadedNetworks(tf.keras.Model):
         loss_inv, _, _ = self._add_cascade_losses(stem_results_inv, img2)
         flow_inv = stem_results_inv[-1]['agg_flow']
 
-        fixed_to_moving_flow = tf.einsum(
-            'bij,bxyzj->bxyzi',
-            fixed_affine_matrix_delta + identity_matrix,
-            flow_inv) + fixed_affine_flow
+        fixed_to_moving_flow = self._compose_affine_with_dense_flow(
+            fixed_affine_matrix_delta, fixed_affine_flow, flow_inv)
         warped_seg_fixed = self.reconstructionseg(seg1, fixed_to_moving_flow)
         dice_score_inv, jacc_score_inv = mask_metrics(warped_seg_fixed, seg2)
         dice_score_affine_inv, jacc_score_affine_inv = mask_metrics(
@@ -219,8 +264,11 @@ class RecursiveCascadedNetworks(tf.keras.Model):
 
         # Both affine/deformable round trips should reduce to the identity.
         ori_flow_loss, ori_flow_loss2 = self._rtcc_loss(
-            flow, flow_inv, fixed_affine_flow, moving_affine_flow,
-            img1_whole_mask, img2_whole_mask)
+            moving_to_fixed_flow=moving_to_fixed_flow,
+            fixed_to_moving_flow=fixed_to_moving_flow,
+            fixed_mask=img1_whole_mask,
+            moving_mask=img2_whole_mask,
+        )
 
         loss = (loss1 + loss_inv + ori_flow_loss + ori_flow_loss2) / 2
 
@@ -259,6 +307,11 @@ class RecursiveCascadedNetworks(tf.keras.Model):
         pearson_r = cov12 / tf.sqrt((var1 + 1e-4) * (var2 + 1e-4))
 
         return tf.reduce_mean(1 - pearson_r)
+
+    def local_ncc_loss(self, img1, warped_img2, window_size=16, epsilon=1e-5):
+        """Local NCC loss available for optional second-stage fine-tuning."""
+        return compute_local_ncc_loss(
+            img1, warped_img2, window_size=window_size, epsilon=epsilon)
 
     def regularize_loss(self, flow):
         """Mean squared first-order difference of a dense displacement field."""

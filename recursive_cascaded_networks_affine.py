@@ -13,6 +13,7 @@ import numpy as np
 import tensorflow as tf
 
 from base_networks import Encoder, VTNAffineStem, affine_flow
+from similarity_losses import local_ncc_loss as compute_local_ncc_loss
 from spatial_transformer import SpatialTransformer
 
 
@@ -218,22 +219,35 @@ class RecursiveCascadedNetworks(tf.keras.Model):
         stem_results = self._run_affine_cascade(img1, img2aug, volume_shape)
         loss1, reg_loss, raw_loss = self._add_cascade_losses(stem_results, img1)
 
-        # ---- per-cascade metrics on the fixed image ------------------------
-        identity_matrix = tf.eye(3, batch_shape=[1])
-        last_affine_flow = stem_results[-1]['agg_flow']
-        flowimg1img2affine = (
-            last_affine_flow + self.reconstruction(augflow2, last_affine_flow))
-        warped_seg_movingaffine = self.reconstructionseg(seg2, flowimg1img2affine)
-        dice_score_affine, jacc_score_affine = mask_metrics(seg1, warped_seg_movingaffine)
+        # Compose the moving augmentation and predicted registration exactly
+        # in affine-parameter space. Warping one affine displacement field by
+        # another would be algebraically equivalent only away from the image
+        # boundary, where interpolation/fill values introduce errors.
+        moving_to_fixed_matrix, moving_to_fixed_translation = self._compose_affine(
+            moving_aug_matrix_delta, moving_aug_translation,
+            stem_results[-1]['agg_W'], stem_results[-1]['agg_b'])
+        moving_to_fixed_flow = affine_flow(
+            moving_to_fixed_matrix, moving_to_fixed_translation,
+            len1, len2, len3)
+        warped_seg_moving = self.reconstructionseg(seg2, moving_to_fixed_flow)
+        dice_score, jacc_score = mask_metrics(seg1, warped_seg_moving)
+        # Keep the published metric names for compatibility. Both now refer to
+        # the same exact composed affine transform instead of two numerically
+        # different dense-flow compositions.
+        dice_score_affine = dice_score
+        jacc_score_affine = jacc_score
         dice_score_ori, jacc_score_ori = mask_metrics(seg1, seg2)
 
         # ---- cascaded affine registration, fixed -> moving ------------------
         stem_results_inv = self._run_affine_cascade(img2, img1aug, volume_shape)
         loss_inv, _, _ = self._add_cascade_losses(stem_results_inv, img2)
 
-        fixed_to_moving_flow = tf.einsum(
-            'bij,bxyzj->bxyzi', fixed_aug_matrix_delta + identity_matrix,
-            stem_results_inv[-1]['agg_flow']) + augflow1
+        fixed_to_moving_matrix, fixed_to_moving_translation = self._compose_affine(
+            fixed_aug_matrix_delta, fixed_aug_translation,
+            stem_results_inv[-1]['agg_W'], stem_results_inv[-1]['agg_b'])
+        fixed_to_moving_flow = affine_flow(
+            fixed_to_moving_matrix, fixed_to_moving_translation,
+            len1, len2, len3)
         warped_seg_fixed = self.reconstructionseg(seg1, fixed_to_moving_flow)
         dice_score_inv, jacc_score_inv = mask_metrics(warped_seg_fixed, seg2)
         dice_score_affine_inv, jacc_score_affine_inv = mask_metrics(
@@ -246,16 +260,6 @@ class RecursiveCascadedNetworks(tf.keras.Model):
             fixed_aug_translation, moving_aug_translation, volume_shape)
 
         loss = (loss1 + loss_inv + ori_flow_loss + ori_flow_loss2) / 2
-
-        # ---- aggregate transform (fixed <- moving), composed with the aug transform
-        output_agg_W, output_agg_b = self._compose_affine(
-            moving_aug_matrix_delta, moving_aug_translation,
-            stem_results[-1]['agg_W'], stem_results[-1]['agg_b'])
-
-        moving_to_fixed_flow = affine_flow(
-            output_agg_W, output_agg_b, len1, len2, len3)
-        warped_seg_moving = self.reconstructionseg(seg2, moving_to_fixed_flow)
-        dice_score, jacc_score = mask_metrics(seg1, warped_seg_moving)
 
         ret = {
             'loss': tf.reshape(loss, (1,)),
@@ -292,3 +296,8 @@ class RecursiveCascadedNetworks(tf.keras.Model):
         pearson_r = cov12 / tf.sqrt((var1 + 1e-4) * (var2 + 1e-4))
 
         return tf.reduce_mean(1 - pearson_r)
+
+    def local_ncc_loss(self, img1, warped_img2, window_size=16, epsilon=1e-5):
+        """Local NCC loss available for optional second-stage fine-tuning."""
+        return compute_local_ncc_loss(
+            img1, warped_img2, window_size=window_size, epsilon=epsilon)

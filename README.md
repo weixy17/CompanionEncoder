@@ -36,6 +36,7 @@ ComE_release/
 ├── recursive_cascaded_networks_*.py   Affine and deformable ComE models
 ├── base_networks.py                   Encoders and registration stems
 ├── spatial_transformer.py             Spatial transformation layer
+├── similarity_losses.py               Optional Local NCC fine-tuning loss
 ├── local_context_norm.py              Context-normalisation layer
 ├── data_util/brain_dataset.py          HDF5 dataset reader and pair construction
 ├── datasets_multimodality/            Dataset configurations and examples
@@ -71,6 +72,11 @@ python3 train_affine.py -g 0
 python3 train_deformable.py -g 0
 ```
 
+Both model classes also expose `local_ncc_loss(fixed, moving, window_size=16)`
+for a separate Local NCC fine-tuning phase. The default training path continues to
+use the global Pearson-correlation `similarity_loss`; no automatic loss cascade or
+switching schedule is applied.
+
 Run `python3 train_affine.py --help` or `python3 train_deformable.py --help` for the complete command-line option list.
 
 ## Citation
@@ -85,4 +91,3 @@ Run `python3 train_affine.py --help` or `python3 train_deformable.py --help` for
   doi     = {10.1016/j.patcog.2026.115555}
 }
 ```
-# CompanionEncoder
